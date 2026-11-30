@@ -1,4 +1,4 @@
-# FilmOpen helper 1.0.0
+# FilmOpen helper 1.0.1
 
 MIT helper for Wan2GP 18.21 (`9d25c601`), installed as `plugins/wan2gp-filmopen`.
 No requirements, key, MCP server or configuration changes. Enable it in Wan2GP's
@@ -8,7 +8,12 @@ Six named Gradio events take one JSON string and return one JSON string:
 `filmopen_info`, `filmopen_models`, `filmopen_download`, `filmopen_generate`,
 `filmopen_job`, `filmopen_cancel`. Models/download take `{tier, models}` where
 models name `modelType`, `transformerQuantization`, `textEncoderQuantization`.
+One request accepts up to three models: `z_image`, `ti2v_2_2` and
+`ltx2_25_22B_distilled`, each in int8 or bf16. WanGP resolves and downloads
+their own files; LTX-2.5 needs WanGP v12.50 or later.
 The helper holds no stack catalogue. Downloads include the separate encoder.
+Version 1.0.1 adds the LTX model list. FilmOpen recognizes 1.0.0 as older and
+updates it through Check; that helper still serves Z-Image and Wan 2.2.
 Generate takes `{clientId, settings}`; overrides in settings are Wan2GP text.
 Jobs are in memory: after restart their ids are unknown. Cancel requests; poll
 job to learn the actual end. Only one download worker runs at a time.

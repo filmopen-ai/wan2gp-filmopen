@@ -14,7 +14,11 @@ from shared.utils import files_locator as fl
 from shared.utils.download import _download_relpath
 from shared.utils.download_progress import download_operation, DownloadCancelled
 
-VERSION = '1.0.0'
+#: The helper version that admits LTX-2.5 model inventory.
+VERSION = '1.0.1'
+#: The WanGP model types this helper admits; its ready answer names them, and the plug-in updates a helper whose list lacks one
+#: a stack needs (7-38la1: LongCat Avatar 1.6 added in place, no new version).
+MODELS = ('z_image', 'ti2v_2_2', 'ltx2_25_22B_distilled', 'longcat_avatar_v1_6')
 # The FilmOpen catalogue entry of each WanGP engine the text endpoint serves (its access row's model_id).
 ENTRIES = {'qwen38_27b': 'llm-qwen38-vl-27b', 'qwen38_9b': 'llm-qwen38-vl-9b'}
 
@@ -57,7 +61,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         # wgp.py runs as __main__ and holds the loaded LLM in this global; a plug-in's copy of it is taken before it loads.
         loaded = getattr(sys.modules.get('__main__'), 'prompt_enhancer_llm_model', None) is not None
         # `admission`: one GPU job at a time (7-26w); the plug-in reads a helper without it as older, so it is updated.
-        return dict(helper=VERSION, admission='one-gpu-job', wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
+        return dict(helper=VERSION, admission='one-gpu-job', models=list(MODELS), wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
                     vramBytes=gpus[0]['vramBytes'] if gpus else None, gpus=gpus, torch=torch.__version__,
                     cuda=torch.version.cuda, ramBytes=psutil.virtual_memory().total, profile=cfg.get('profile'),
                     quantizations=dict(transformer=cfg.get('transformer_quantization'), textEncoder=cfg.get('text_encoder_quantization')),
@@ -82,8 +86,9 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return ENHANCER_ID_TO_LOCAL_ENGINE.get(self.server_config.get('enhancer_enabled'))
 
     def _spec(self, model):
+        """Accepts the published runtime models (MODELS) in int8 or bf16 only."""
         kind = model['modelType']
-        if kind not in ('z_image', 'ti2v_2_2') or any(model[k] not in ('int8', 'bf16') for k in ('transformerQuantization', 'textEncoderQuantization')):
+        if kind not in MODELS or any(model[k] not in ('int8', 'bf16') for k in ('transformerQuantization', 'textEncoderQuantization')):
             raise ValueError('Unsupported model or quantization')
         definition = self.get_model_def(kind)
         weight = self.get_model_filename(kind, quantization=model['transformerQuantization'], dtype_policy=self.transformer_dtype_policy)
@@ -102,7 +107,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         for url, extra in ((weight, None), (encoder, folder)):
             path = os.path.join(extra or '', os.path.basename(url))
             add(path, fl.get_local_model_filename(url, extra_paths=extra))
-        # These two selected base definitions have no LoRAs; retain their secondary URLs too.
+        # Retain the selected base definitions' secondary URLs too.
         for prop in ('preload_URLs', 'VAE_URLs'):
             urls = self.get_model_recursive_prop(kind, prop, return_list=True, model_def=definition) if prop == 'preload_URLs' else definition.get(prop, [])
             for url in ([urls] if isinstance(urls, str) else urls or []):
@@ -122,9 +127,10 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return {'models': [self._inventory(m) for m in self._payload_models(payload)]}
 
     def _payload_models(self, payload):
+        """Accepts one to three entries, each passing the runtime model whitelist."""
         models = payload['models']
-        if not isinstance(models, list) or not 1 <= len(models) <= 2:
-            raise ValueError('Supply one or two models')
+        if not isinstance(models, list) or not 1 <= len(models) <= 3:
+            raise ValueError('Supply one to three models')
         for model in models:
             self._spec(model)
         return models
@@ -167,6 +173,49 @@ class FilmOpenPlugin(WAN2GPPlugin):
             entry['thread'].start()
         return {'download': job_id}
 
+    @staticmethod
+    def _fit_reference(settings, job):
+        """An anchor reference (`image_refs`) made the requested shape before the job: WanGP sizes a KI canvas from the picture,
+        so it is turned upright by its EXIF orientation (as WanGP turns a reference), centre-cropped to the requested aspect and
+        resized to the requested resolution."""
+        refs, resolution = settings.get('image_refs'), settings.get('resolution')
+        if not isinstance(refs, list) or not refs or not isinstance(resolution, str):
+            return settings, None
+        from PIL import Image, ImageOps
+        width, height = (int(n) for n in resolution.split('x'))
+        source = refs[0]
+        with Image.open(source) as raw:
+            stored = raw.size
+            picture = ImageOps.exif_transpose(raw)
+            w, h = picture.size
+            if (w, h) == (width, height) and stored == (w, h):
+                fitted = dict(job=job, input=dict(path=source, width=w, height=h, stored=list(stored)), crop=None, output=dict(path=source, width=w, height=h),
+                              requested=resolution, reason='already the requested size, upright')
+                log('reference.fitted', **fitted)
+                return settings, fitted
+            if w * height > h * width:
+                cw = round(h * width / height); box = ((w - cw) // 2, 0, (w - cw) // 2 + cw, h)
+            else:
+                ch = round(w * height / width); box = (0, (h - ch) // 2, w, (h - ch) // 2 + ch)
+            out = source + '.filmopen-' + resolution + '.png'
+            picture.convert('RGB').crop(box).resize((width, height), Image.LANCZOS).save(out)
+        fitted = dict(job=job, input=dict(path=source, width=w, height=h, stored=list(stored)), crop=list(box), output=dict(path=out, width=width, height=height),
+                      requested=resolution, reason='turned upright by its orientation, centre-cropped to the requested aspect and resized: WanGP sizes the canvas from the anchor picture')
+        log('reference.fitted', **fitted)
+        return dict(settings, image_refs=[out] + refs[1:]), fitted
+
+    @staticmethod
+    def _measure_file(path):
+        """What a saved file holds — frames, fps, seconds — read by WanGP's own reader; a failure is said, never guessed."""
+        try:
+            from shared.utils.utils import get_video_info
+            fps, width, height, frames = get_video_info(path)
+            measured = dict(path=path, frames=frames, fps=fps, seconds=frames / fps if fps else None, width=width, height=height)
+        except Exception as error:
+            measured = dict(path=path, frames=None, fps=None, seconds=None, error=f'{type(error).__name__}: {error}')
+        log('job.measured', **measured)
+        return measured
+
     def _generate(self, payload):
         client_id = str(payload['clientId'])
         settings = dict(payload['settings'], client_id=client_id)
@@ -186,6 +235,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
             if self._llm.locked():
                 log('gpu.busy', refused='render', holder='text', job=client_id, since=self._text, reason='a completion runs on the local LLM')
                 return {'busy': 'text', 'message': 'WanGP is answering a text request on its local model; render again when it finishes'}
+            settings, fitted = self._fit_reference(settings, client_id)
             if self._session is None:
                 from shared.api import WanGPSession
                 service = self.state.value.service
@@ -195,7 +245,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
             entry['job'] = self._session.submit_task(settings, callbacks=Callbacks())
             self._jobs[client_id] = entry
             log('generate.admitted', job=client_id, settings=settings, reason='no completion holds the GPU')
-        return {'job': client_id}
+        return {'job': client_id, **({'reference': fitted} if fitted else {})}
 
     def _render(self):
         """The render that holds the GPU, as the log names it — the helper's own job submitted and not done, WanGP's
@@ -220,7 +270,10 @@ class FilmOpenPlugin(WAN2GPPlugin):
         if job.done:
             result = job.result()
             state = 'done' if result.success and result.generated_files else 'cancelled' if result.cancelled else 'failed'
-            return dict(kind='generate', state=state, progress=entry['progress'], files=result.generated_files, error=[str(e) for e in result.errors] or None)
+            if state == 'done' and 'measured' not in entry:
+                entry['measured'] = [self._measure_file(f) for f in result.generated_files]
+            return dict(kind='generate', state=state, progress=entry['progress'], files=result.generated_files, error=[str(e) for e in result.errors] or None,
+                        **({'measured': entry['measured']} if state == 'done' else {}))
         queue = [t.get('params', {}).get('client_id') for t in gen.get('queue', []) or [] if isinstance(t, dict)]
         running = bool(queue) and queue[0] == job_id and bool(gen.get('in_progress'))
         return dict(kind='generate', state='running' if running else 'queued', progress=dict(entry['progress'], download=gen.get('download_progress') if running else None), files=[], error=None)
@@ -299,11 +352,13 @@ class FilmOpenPlugin(WAN2GPPlugin):
                         switch = requested != actual
                         log('complete.engine', requested=requested, actual=actual, own=own, decision='switch' if switch else 'run',
                             waitedMs=int((held - waited) * 1000), reason="read under WanGP's config lock; its saves wait while the loader runs")
-                        if switch:
-                            cfg['enhancer_enabled'], cfg['prompt_enhancer_quantization'] = wanted, self._quantization(requested, own[1])
-                            self.reset_prompt_enhancer()
-                            log('complete.engine.switched', engine=requested, enhancerEnabled=wanted, quantization=cfg['prompt_enhancer_quantization'])
+                        # 1-40a (#63): the restoring try opens before the switch's reset, so WanGP's values are put back however
+                        # the reset or the load ends.
                         try:
+                            if switch:
+                                cfg['enhancer_enabled'], cfg['prompt_enhancer_quantization'] = wanted, self._quantization(requested, own[1])
+                                self.reset_prompt_enhancer()
+                                log('complete.engine.switched', engine=requested, enhancerEnabled=wanted, quantization=cfg['prompt_enhancer_quantization'])
                             model, _ = self.ensure_prompt_enhancer_loaded()
                         except Exception as error:
                             raise RuntimeError(f'WanGP could not load {requested}: {type(error).__name__}: {error}') from error
