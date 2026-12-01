@@ -17,8 +17,13 @@ from shared.utils.download_progress import download_operation, DownloadCancelled
 #: The helper version that admits LTX-2.5 model inventory.
 VERSION = '1.0.1'
 #: The WanGP model types this helper admits; its ready answer names them, and the plug-in updates a helper whose list lacks one
-#: a stack needs (7-38la1: LongCat Avatar 1.6 added in place, no new version).
-MODELS = ('z_image', 'ti2v_2_2', 'ltx2_25_22B_distilled', 'longcat_avatar_v1_6')
+#: a stack needs (7-38la1: LongCat Avatar 1.6 added in place; 7-39lw2: Wan 2.2 14B, H3 and pi-H3; no new version).
+MODELS = ('z_image', 'ti2v_2_2', 'ltx2_25_22B_distilled', 'longcat_avatar_v1_6', 'i2v_2_2', 'minimax_h3_fl2va_pruned',
+          'minimax_h3_fl2va_pruned_pi_dwd_2step', 'minimax_h3_fl2va_pruned_pi_dwd_4step')
+#: The WanGP globals the helper requests; WanGP hands them over after `setup_ui`, and `create_ui` logs any it did not.
+GLOBALS = ('WanGP_version', 'server_config', 'get_model_filename', 'get_model_def', 'get_base_model_type', 'get_model_recursive_prop',
+           'model_types_handlers', 'transformer_dtype_policy', 'download_models', 'get_lora_dir', 'get_lora_local_path',
+           'ensure_prompt_enhancer_loaded', 'is_generation_in_progress', 'reset_prompt_enhancer')
 # The FilmOpen catalogue entry of each WanGP engine the text endpoint serves (its access row's model_id).
 ENTRIES = {'qwen38_27b': 'llm-qwen38-vl-27b', 'qwen38_9b': 'llm-qwen38-vl-9b'}
 
@@ -34,10 +39,7 @@ def _since(started):
 
 class FilmOpenPlugin(WAN2GPPlugin):
     def setup_ui(self):
-        for name in ('WanGP_version', 'server_config', 'get_model_filename', 'get_model_def',
-                     'get_base_model_type', 'get_model_recursive_prop', 'model_types_handlers',
-                     'transformer_dtype_policy', 'download_models',
-                     'ensure_prompt_enhancer_loaded', 'is_generation_in_progress', 'reset_prompt_enhancer'):
+        for name in GLOBALS:
             self.request_global(name)
         self.request_component('state')
         self.add_tab(tab_id='filmopen', label='FilmOpen', component_constructor=self.create_ui)
@@ -61,7 +63,8 @@ class FilmOpenPlugin(WAN2GPPlugin):
         # wgp.py runs as __main__ and holds the loaded LLM in this global; a plug-in's copy of it is taken before it loads.
         loaded = getattr(sys.modules.get('__main__'), 'prompt_enhancer_llm_model', None) is not None
         # `admission`: one GPU job at a time (7-26w); the plug-in reads a helper without it as older, so it is updated.
-        return dict(helper=VERSION, admission='one-gpu-job', models=list(MODELS), wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
+        # `inventory`: the files are WanGP's resolved selection (7-39lw2), for the plug-in's own check (lw1); no version is raised.
+        return dict(helper=VERSION, admission='one-gpu-job', inventory='resolved', models=list(MODELS), wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
                     vramBytes=gpus[0]['vramBytes'] if gpus else None, gpus=gpus, torch=torch.__version__,
                     cuda=torch.version.cuda, ramBytes=psutil.virtual_memory().total, profile=cfg.get('profile'),
                     quantizations=dict(transformer=cfg.get('transformer_quantization'), textEncoder=cfg.get('text_encoder_quantization')),
@@ -85,46 +88,80 @@ class FilmOpenPlugin(WAN2GPPlugin):
         from shared.remote_llm.config import ENHANCER_ID_TO_LOCAL_ENGINE
         return ENHANCER_ID_TO_LOCAL_ENGINE.get(self.server_config.get('enhancer_enabled'))
 
-    def _spec(self, model):
+    @staticmethod
+    def _check(model):
         """Accepts the published runtime models (MODELS) in int8 or bf16 only."""
-        kind = model['modelType']
-        if kind not in MODELS or any(model[k] not in ('int8', 'bf16') for k in ('transformerQuantization', 'textEncoderQuantization')):
+        if model['modelType'] not in MODELS or any(model[k] not in ('int8', 'bf16') for k in ('transformerQuantization', 'textEncoderQuantization')):
             raise ValueError('Unsupported model or quantization')
-        definition = self.get_model_def(kind)
-        weight = self.get_model_filename(kind, quantization=model['transformerQuantization'], dtype_policy=self.transformer_dtype_policy)
-        urls = self.get_model_recursive_prop(kind, 'text_encoder_URLs', return_list=True, model_def=definition)
-        encoder = self.get_model_filename(kind, quantization=model['textEncoderQuantization'], dtype_policy=self.transformer_dtype_policy, URLs=urls)
-        return kind, definition, weight, encoder
 
-    def _inventory(self, model):
-        kind, definition, weight, encoder = self._spec(model)
-        folder = definition.get('text_encoder_folder')
+    def _selection(self, model):
+        """WanGP's own file selection for one model, made as its loader makes it before a render (`wgp.py:4567-4627` at
+        4f8d5edd93): the definition resolved for the request's quantizations, then the primary, the secondary (`URLs2`), each
+        module (file type 1) and the encoder, each with the `download_models` arguments WanGP gives it. The LoRAs, preload, VAE
+        and handler files are WanGP's own walk over the resolved definition (`download_models`, :4116-4156); the inventory
+        follows that walk and the download leaves it to WanGP. No configuration a person chose in WanGP is applied: a render
+        FilmOpen starts names none, so the default is resolved (7-39lw2 plan 2, M2). A module given as a dict of `URLs`/`URLs2`
+        (:4597-4605) and a definition's `source`/`module_source` (:4097) are left out: no admitted type has one."""
+        self._check(model)
+        kind, tq, eq = model['modelType'], model['transformerQuantization'], model['textEncoderQuantization']
+        definition = self.get_model_def(kind)
+        resolver = getattr(self.model_types_handlers[self.get_base_model_type(kind)], 'resolve_runtime_model_def', None)
+        # The resolver's input as wgp.py:4569-4571 builds it.
+        resolved = definition if resolver is None else resolver(definition, dict(
+            self.server_config, transformer_quantization=tq, text_encoder_quantization=eq,
+            mixed_precision=self.server_config.get('mixed_precision', '0'), vae_precision='16'))
+        changed = {k: resolved.get(k) for k in sorted(set(definition) | set(resolved)) if definition.get(k) != resolved.get(k)}
+        log('models.resolved', modelType=kind, transformerQuantization=tq, textEncoderQuantization=eq, resolver=resolver is not None,
+            changed=changed, reason='the handler resolves the definition for these quantizations' if resolver else 'the handler has no resolver')
+        name = lambda quantization=tq, **kw: self.get_model_filename(kind, quantization=quantization, dtype_policy=self.transformer_dtype_policy, **kw)
+        calls = [('URLs', name(model_def=resolved), 0, 1, None)]
+        if 'URLs2' in resolved:
+            calls.append(('URLs2', name(submodel_no=2, model_def=resolved), 0, 2, None))
+        for module in self.get_model_recursive_prop(kind, 'modules', return_list=True, model_def=resolved):
+            # A module id names its own definition's one list of files (wgp.py:4579); a list is chosen by quantization.
+            if isinstance(module, str):
+                module = self.get_model_recursive_prop(module, 'modules', sub_prop_name='_list', return_list=True)
+            calls.append(('modules', name(module_type=module), 1, 0, None))
+        urls = self.get_model_recursive_prop(kind, 'text_encoder_URLs', return_list=True, model_def=resolved)
+        calls.append(('text_encoder_URLs', name(eq, URLs=urls), 2, -1, resolved.get('text_encoder_folder')))
+        # WanGP skips an empty name (wgp.py:4624).
+        return kind, resolved, [call for call in calls if call[1]]
+
+    def _inventory(self, model, selection):
+        """What WanGP would find on disk for one model: its selection (`_selection`), then the walk `download_models` makes over
+        the resolved definition — preload and VAE files looked up with the LoRA folder, LoRAs at their LoRA path, the handler's
+        files (`wgp.py:4116-4156`)."""
+        kind, resolved, calls = selection
         files = []
-        def add(path, local):
+        def add(prop, source, path, local):
             item = dict(path=local or path, bytes=os.path.getsize(local) if local else None)
             files.append(item)
-            log('models.file', modelType=kind, **item, reason='present on disk; content not checked' if local else 'not found by WanGP locator')
-        for url, extra in ((weight, None), (encoder, folder)):
-            path = os.path.join(extra or '', os.path.basename(url))
-            add(path, fl.get_local_model_filename(url, extra_paths=extra))
-        # Retain the selected base definitions' secondary URLs too.
+            log('models.file', modelType=kind, transformerQuantization=model['transformerQuantization'],
+                textEncoderQuantization=model['textEncoderQuantization'], property=prop, source=source, **item,
+                decision='present' if local else 'missing', reason='present on disk; content not checked' if local else 'not found where WanGP looks')
+        for prop, url, _, _, folder in calls:
+            add(prop, url, os.path.join(folder or '', os.path.basename(url)), fl.get_local_model_filename(url, extra_paths=folder))
+        lora_dir = self.get_lora_dir(kind)
         for prop in ('preload_URLs', 'VAE_URLs'):
-            urls = self.get_model_recursive_prop(kind, prop, return_list=True, model_def=definition) if prop == 'preload_URLs' else definition.get(prop, [])
+            urls = self.get_model_recursive_prop(kind, prop, return_list=True, model_def=resolved) if prop == 'preload_URLs' else resolved.get(prop, [])
             for url in ([urls] if isinstance(urls, str) else urls or []):
-                add(os.path.basename(url), fl.get_local_model_filename(url))
+                add(prop, url, os.path.basename(url), fl.get_local_model_filename(url, lora_dir=lora_dir))
+        for url in self.get_model_recursive_prop(kind, 'loras', return_list=True, model_def=resolved):
+            path = self.get_lora_local_path(lora_dir, url)
+            add('loras', url, path, path if os.path.isfile(path) else None)
         handler = self.model_types_handlers[self.get_base_model_type(kind)]
-        definitions = handler.query_model_files(lambda name: [os.path.basename(name)] if name else [], self.get_base_model_type(kind), definition)
+        definitions = handler.query_model_files(lambda name: [os.path.basename(name)] if name else [], self.get_base_model_type(kind), resolved)
         for entry in definitions if isinstance(definitions, list) else [definitions]:
             targets = entry.get('targetFolderList') or [None] * len(entry['sourceFolderList'])
             for source, names, target in zip(entry['sourceFolderList'], entry['fileList'], targets):
                 for name in names:
                     path = _download_relpath(source, name, target)
-                    add(path, fl.locate_file(path, error_if_none=False))
+                    add('query_model_files', entry.get('repoId'), path, fl.locate_file(path, error_if_none=False))
         present = sum(f['bytes'] is not None for f in files)
         return dict(modelType=kind, status='present' if present == len(files) else 'partial' if present else 'missing', files=files)
 
     def _models(self, payload):
-        return {'models': [self._inventory(m) for m in self._payload_models(payload)]}
+        return {'models': [self._inventory(m, self._selection(m)) for m in self._payload_models(payload)]}
 
     def _payload_models(self, payload):
         """Accepts one to three entries, each passing the runtime model whitelist."""
@@ -132,7 +169,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         if not isinstance(models, list) or not 1 <= len(models) <= 3:
             raise ValueError('Supply one to three models')
         for model in models:
-            self._spec(model)
+            self._check(model)
         return models
 
     def _download_models(self, payload):
@@ -154,14 +191,20 @@ class FilmOpenPlugin(WAN2GPPlugin):
                 try:
                     with download_operation(entry['gen']):
                         for model in models:
-                            inventory = self._inventory(model)
+                            selection = self._selection(model)
+                            inventory = self._inventory(model, selection)
                             if inventory['status'] == 'present':
                                 log('download.skip', job=job_id, inventory=inventory, reason='all files present')
                                 continue
-                            kind, definition, weight, encoder = self._spec(model)
-                            log('download.model', job=job_id, model=model, weight=weight, encoder=encoder, reason=inventory['status'])
-                            self.download_models(weight, kind, model_def=definition, gen=entry['gen'])
-                            self.download_models(encoder, kind, 2, -1, force_path=definition.get('text_encoder_folder'), model_def=definition, gen=entry['gen'])
+                            kind, resolved, calls = selection
+                            log('download.selection', job=job_id, model=model, reason=inventory['status'],
+                                calls=[dict(property=c[0], source=c[1], fileType=c[2], submodel=c[3], folder=c[4]) for c in calls])
+                            # The primary's call (file type 0) also walks the LoRAs, preload, VAE and handler files of the
+                            # resolved definition, as a render's load does.
+                            for prop, url, file_type, submodel, folder in calls:
+                                log('download.call', job=job_id, modelType=kind, property=prop, source=url, fileType=file_type, submodel=submodel,
+                                    folder=folder, elapsedMs=int((time.monotonic() - entry['started']) * 1000))
+                                self.download_models(url, kind, file_type, submodel, force_path=folder, model_def=resolved, gen=entry['gen'])
                     entry['state'] = 'done'
                 except DownloadCancelled as error:
                     entry.update(state='cancelled', error=str(error))
@@ -296,6 +339,13 @@ class FilmOpenPlugin(WAN2GPPlugin):
         from fastapi import FastAPI
         from fastapi.responses import JSONResponse
         app = FastAPI()
+        @app.get('/version')
+        def version():  # 7-39pb: /filmopen/version, a rented server's readiness probe; it reads nothing but VERSION.
+            started = time.monotonic()
+            log('version.request', path='/filmopen/version')
+            answer = {'filmopen_wan2gp': VERSION}
+            log('version.answer', status=200, answer=answer, elapsedMs=int((time.monotonic() - started) * 1000))
+            return JSONResponse(answer)
         @app.post('/v1/chat/completions')
         def chat(body: dict):  # A plain def: FastAPI runs it on a worker thread, so a long generation blocks no other request.
             status, answer = self._complete(body)
@@ -467,6 +517,11 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return rewritten
 
     def create_ui(self):
+        # WanGP hands the requested globals over after setup_ui (plugins.py:2004), skipping a name it lacks and setting a
+        # restricted one to None (:1876-1880); this is the helper's first code after that.
+        for name in GLOBALS:
+            if getattr(self, name, None) is None:
+                log('helper.global.missing', name=name, reason='requested in setup_ui and not handed over by WanGP; the helper fails where it uses it')
         gr.Markdown('FilmOpen helper ' + VERSION)
         for name, handler in (('info', self._info), ('models', self._models), ('download', self._download_models), ('generate', self._generate), ('job', self._job), ('cancel', self._cancel)):
             box_in, box_out = gr.Textbox(visible=False), gr.Textbox(visible=False)

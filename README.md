@@ -1,6 +1,6 @@
 # FilmOpen helper 1.0.1
 
-MIT helper for Wan2GP 18.21 (`9d25c601`), installed as `plugins/wan2gp-filmopen`.
+MIT helper for Wan2GP 20.30 (`4f8d5edd93`), installed as `plugins/wan2gp-filmopen`.
 No requirements, key, MCP server or configuration changes. Enable it in Wan2GP's
 Plugins tab and restart. FilmOpen's Set up action uses Wan2GP's own installer.
 
@@ -8,10 +8,18 @@ Six named Gradio events take one JSON string and return one JSON string:
 `filmopen_info`, `filmopen_models`, `filmopen_download`, `filmopen_generate`,
 `filmopen_job`, `filmopen_cancel`. Models/download take `{tier, models}` where
 models name `modelType`, `transformerQuantization`, `textEncoderQuantization`.
-One request accepts up to three models: `z_image`, `ti2v_2_2` and
-`ltx2_25_22B_distilled`, each in int8 or bf16. WanGP resolves and downloads
-their own files; LTX-2.5 needs WanGP v12.50 or later.
-The helper holds no stack catalogue. Downloads include the separate encoder.
+One request accepts up to three models: `z_image`, `ti2v_2_2`,
+`ltx2_25_22B_distilled`, `longcat_avatar_v1_6`, `i2v_2_2`,
+`minimax_h3_fl2va_pruned`, `minimax_h3_fl2va_pruned_pi_dwd_2step` and
+`minimax_h3_fl2va_pruned_pi_dwd_4step`, each in int8 or bf16; LTX-2.5 needs
+WanGP v12.50 or later. The helper selects a model's files as WanGP's loader
+does before a render: the definition resolved for the request's quantizations
+(WanGP's default configuration, since a FilmOpen render chooses none), then the
+primary, the second model (`URLs2`, Wan 2.2's low-noise half), each module and the encoder, and the
+preload and VAE files, the LoRAs at their LoRA folder and the handler's own
+files. Models lists exactly those; Download files asks WanGP for the same ones,
+never another quantization's. `filmopen_info` says so with
+`inventory: "resolved"`. The helper holds no stack catalogue.
 Version 1.0.1 adds the LTX model list. FilmOpen recognizes 1.0.0 as older and
 updates it through Check; that helper still serves Z-Image and Wan 2.2.
 Generate takes `{clientId, settings}`; overrides in settings are Wan2GP text.
@@ -20,8 +28,19 @@ job to learn the actual end. Only one download worker runs at a time.
 Generate answers `{busy: "text", message}` while a completion runs: one GPU job
 at a time, text or render (`admission: "one-gpu-job"` in `filmopen_info`).
 
-Requests, answers, file decisions, progress and errors print to Wan2GP's console.
+Requests, answers, file decisions, progress and errors print to Wan2GP's console:
+`models.resolved` once per model (the quantizations and the keys the resolver
+changed), `models.file` per file (its property, source, path, size and
+decision), `download.selection` and `download.call` (file type, sub-model) before
+each WanGP download, and `helper.global.missing` for a WanGP global the
+helper asked for and was not given.
 Do not put credentials in these requests. Offline tests use stubbed Wan2GP APIs.
+
+**Version.** `GET /filmopen/version` answers `{"filmopen_wan2gp": "<version>"}`
+and logs `version.request` and `version.answer` (status, answer, elapsed
+milliseconds). It reads nothing else, so a rented server's start can probe it;
+it proves the web app is mounted, not that the FilmOpen tab's Gradio events
+(`filmopen_info`, `filmopen_generate`) registered.
 
 **Text endpoint.** The helper also serves `POST /filmopen/v1/chat/completions`
 on WanGP's own server, through WanGP's plug-in web-app API (no WanGP file is
