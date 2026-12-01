@@ -164,10 +164,10 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return {'models': [self._inventory(m, self._selection(m)) for m in self._payload_models(payload)]}
 
     def _payload_models(self, payload):
-        """Accepts one to three entries, each passing the runtime model whitelist."""
+        """Accepts one or more entries, each passing the runtime model whitelist."""
         models = payload['models']
-        if not isinstance(models, list) or not 1 <= len(models) <= 3:
-            raise ValueError('Supply one to three models')
+        if not isinstance(models, list) or not models:
+            raise ValueError('Supply one or more models')
         for model in models:
             self._check(model)
         return models

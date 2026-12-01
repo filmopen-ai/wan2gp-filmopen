@@ -8,7 +8,7 @@ Six named Gradio events take one JSON string and return one JSON string:
 `filmopen_info`, `filmopen_models`, `filmopen_download`, `filmopen_generate`,
 `filmopen_job`, `filmopen_cancel`. Models/download take `{tier, models}` where
 models name `modelType`, `transformerQuantization`, `textEncoderQuantization`.
-One request accepts up to three models: `z_image`, `ti2v_2_2`,
+The models are `z_image`, `ti2v_2_2`,
 `ltx2_25_22B_distilled`, `longcat_avatar_v1_6`, `i2v_2_2`,
 `minimax_h3_fl2va_pruned`, `minimax_h3_fl2va_pruned_pi_dwd_2step` and
 `minimax_h3_fl2va_pruned_pi_dwd_4step`, each in int8 or bf16; LTX-2.5 needs
