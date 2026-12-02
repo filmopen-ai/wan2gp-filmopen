@@ -1,4 +1,4 @@
-# FilmOpen helper 1.0.1
+# FilmOpen helper 1.1.0
 
 MIT helper for Wan2GP 20.30 (`4f8d5edd93`), installed as `plugins/wan2gp-filmopen`.
 No requirements, key, MCP server or configuration changes. Enable it in Wan2GP's
@@ -20,8 +20,19 @@ preload and VAE files, the LoRAs at their LoRA folder and the handler's own
 files. Models lists exactly those; Download files asks WanGP for the same ones,
 never another quantization's. `filmopen_info` says so with
 `inventory: "resolved"`. The helper holds no stack catalogue.
-Version 1.0.1 adds the LTX model list. FilmOpen recognizes 1.0.0 as older and
-updates it through Check; that helper still serves Z-Image and Wan 2.2.
+Version 1.1.0 keeps no list of model types: Models and Download files take any
+type WanGP defines, in the quantizations WanGP's own Configuration offers, and
+refuse another with `Unknown model type <type>` or `Unknown transformer (text
+encoder) quantization <value>`, logged as `models.refused` with WanGP's values.
+FilmOpen recognizes an older helper (1.0.1, with its list) by its version and
+updates it through Set up.
+Download files takes, beside the models, an optional `cache` folder and the
+`pins` of the files (`{category, filename, bytes, sha256}`): a missing file the
+cache holds at `<cache>/<category>/<filename>` (its path from WanGP's folder, `ckpts/Qwen3/tokenizer.json`) with its pinned bytes and SHA-256
+is copied in rather than downloaded, and a file WanGP downloads is copied into
+the cache where it matches its pin (`cache.hit`, `.miss`, `.skip`, `.refused`,
+`.kept`, `.notKept`, each with its path, bytes, hash, times and reason). The
+inventory names each file's `target`, where it is or where WanGP puts it.
 Generate takes `{clientId, settings}`; overrides in settings are Wan2GP text.
 Jobs are in memory: after restart their ids are unknown. Cancel requests; poll
 job to learn the actual end. Only one download worker runs at a time.

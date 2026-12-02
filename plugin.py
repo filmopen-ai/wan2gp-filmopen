@@ -1,8 +1,10 @@
 # 1-29W1 step 1 Astra critic: API 8/10, code 8/10; logging included.
 """FilmOpen's six plain Gradio events and its text endpoint; WanGP owns the queue, the downloads and the LLM."""
+import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -14,16 +16,13 @@ from shared.utils import files_locator as fl
 from shared.utils.download import _download_relpath
 from shared.utils.download_progress import download_operation, DownloadCancelled
 
-#: The helper version that admits LTX-2.5 model inventory.
-VERSION = '1.0.1'
-#: The WanGP model types this helper admits; its ready answer names them, and the plug-in updates a helper whose list lacks one
-#: a stack needs (7-38la1: LongCat Avatar 1.6 added in place; 7-39lw2: Wan 2.2 14B, H3 and pi-H3; no new version).
-MODELS = ('z_image', 'ti2v_2_2', 'ltx2_25_22B_distilled', 'longcat_avatar_v1_6', 'i2v_2_2', 'minimax_h3_fl2va_pruned',
-          'minimax_h3_fl2va_pruned_pi_dwd_2step', 'minimax_h3_fl2va_pruned_pi_dwd_4step')
+#: The helper version that admits any model type WanGP defines (the owner's word 13, 7-40: no FilmOpen list).
+VERSION = '1.1.0'
 #: The WanGP globals the helper requests; WanGP hands them over after `setup_ui`, and `create_ui` logs any it did not.
 GLOBALS = ('WanGP_version', 'server_config', 'get_model_filename', 'get_model_def', 'get_base_model_type', 'get_model_recursive_prop',
            'model_types_handlers', 'transformer_dtype_policy', 'download_models', 'get_lora_dir', 'get_lora_local_path',
-           'ensure_prompt_enhancer_loaded', 'is_generation_in_progress', 'reset_prompt_enhancer')
+           'ensure_prompt_enhancer_loaded', 'is_generation_in_progress', 'reset_prompt_enhancer',
+           'transformer_quantization_choices', 'text_encoder_quantization_choices')
 # The FilmOpen catalogue entry of each WanGP engine the text endpoint serves (its access row's model_id).
 ENTRIES = {'qwen38_27b': 'llm-qwen38-vl-27b', 'qwen38_9b': 'llm-qwen38-vl-9b'}
 
@@ -64,7 +63,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         loaded = getattr(sys.modules.get('__main__'), 'prompt_enhancer_llm_model', None) is not None
         # `admission`: one GPU job at a time (7-26w); the plug-in reads a helper without it as older, so it is updated.
         # `inventory`: the files are WanGP's resolved selection (7-39lw2), for the plug-in's own check (lw1); no version is raised.
-        return dict(helper=VERSION, admission='one-gpu-job', inventory='resolved', models=list(MODELS), wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
+        return dict(helper=VERSION, admission='one-gpu-job', inventory='resolved', wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
                     vramBytes=gpus[0]['vramBytes'] if gpus else None, gpus=gpus, torch=torch.__version__,
                     cuda=torch.version.cuda, ramBytes=psutil.virtual_memory().total, profile=cfg.get('profile'),
                     quantizations=dict(transformer=cfg.get('transformer_quantization'), textEncoder=cfg.get('text_encoder_quantization')),
@@ -88,11 +87,19 @@ class FilmOpenPlugin(WAN2GPPlugin):
         from shared.remote_llm.config import ENHANCER_ID_TO_LOCAL_ENGINE
         return ENHANCER_ID_TO_LOCAL_ENGINE.get(self.server_config.get('enhancer_enabled'))
 
-    @staticmethod
-    def _check(model):
-        """Accepts the published runtime models (MODELS) in int8 or bf16 only."""
-        if model['modelType'] not in MODELS or any(model[k] not in ('int8', 'bf16') for k in ('transformerQuantization', 'textEncoderQuantization')):
-            raise ValueError('Unsupported model or quantization')
+    def _admit(self, model):
+        """A model type WanGP defines, in quantizations WanGP's own Configuration offers (its `*_quantization_choices`); its
+        definition, else a ValueError naming what is unknown, logged with the request and WanGP's values."""
+        kind, tq, eq = model['modelType'], model['transformerQuantization'], model['textEncoderQuantization']
+        definition = self.get_model_def(kind)
+        allowed = dict(transformer=[v for _, v in self.transformer_quantization_choices], textEncoder=[v for _, v in self.text_encoder_quantization_choices])
+        refusal = (f'Unknown model type {kind}', 'WanGP has no definition of this model type', None) if definition is None else \
+            (f'Unknown transformer quantization {tq}', "not among WanGP's transformer quantizations", allowed['transformer']) if tq not in allowed['transformer'] else \
+            (f'Unknown text encoder quantization {eq}', "not among WanGP's text encoder quantizations", allowed['textEncoder']) if eq not in allowed['textEncoder'] else None
+        if refusal:
+            log('models.refused', modelType=kind, transformerQuantization=tq, textEncoderQuantization=eq, error=refusal[0], reason=refusal[1], allowed=refusal[2])
+            raise ValueError(refusal[0])
+        return definition
 
     def _selection(self, model):
         """WanGP's own file selection for one model, made as its loader makes it before a render (`wgp.py:4567-4627` at
@@ -101,10 +108,10 @@ class FilmOpenPlugin(WAN2GPPlugin):
         and handler files are WanGP's own walk over the resolved definition (`download_models`, :4116-4156); the inventory
         follows that walk and the download leaves it to WanGP. No configuration a person chose in WanGP is applied: a render
         FilmOpen starts names none, so the default is resolved (7-39lw2 plan 2, M2). A module given as a dict of `URLs`/`URLs2`
-        (:4597-4605) and a definition's `source`/`module_source` (:4097) are left out: no admitted type has one."""
-        self._check(model)
+        (:4597-4605) and a definition's `source`/`module_source` (:4097) are left out: none of the types FilmOpen's stacks name
+        has one."""
+        definition = self._admit(model)
         kind, tq, eq = model['modelType'], model['transformerQuantization'], model['textEncoderQuantization']
-        definition = self.get_model_def(kind)
         resolver = getattr(self.model_types_handlers[self.get_base_model_type(kind)], 'resolve_runtime_model_def', None)
         # The resolver's input as wgp.py:4569-4571 builds it.
         resolved = definition if resolver is None else resolver(definition, dict(
@@ -133,8 +140,9 @@ class FilmOpenPlugin(WAN2GPPlugin):
         files (`wgp.py:4116-4156`)."""
         kind, resolved, calls = selection
         files = []
-        def add(prop, source, path, local):
-            item = dict(path=local or path, bytes=os.path.getsize(local) if local else None)
+        # `target`: where the file is, else where WanGP puts it (files_locator.get_download_location), for the model cache.
+        def add(prop, source, path, local, target=None):
+            item = dict(path=local or path, bytes=os.path.getsize(local) if local else None, target=local or target or fl.get_download_location(path))
             files.append(item)
             log('models.file', modelType=kind, transformerQuantization=model['transformerQuantization'],
                 textEncoderQuantization=model['textEncoderQuantization'], property=prop, source=source, **item,
@@ -145,10 +153,10 @@ class FilmOpenPlugin(WAN2GPPlugin):
         for prop in ('preload_URLs', 'VAE_URLs'):
             urls = self.get_model_recursive_prop(kind, prop, return_list=True, model_def=resolved) if prop == 'preload_URLs' else resolved.get(prop, [])
             for url in ([urls] if isinstance(urls, str) else urls or []):
-                add(prop, url, os.path.basename(url), fl.get_local_model_filename(url, lora_dir=lora_dir))
+                add(prop, url, os.path.basename(url), fl.get_local_model_filename(url, lora_dir=lora_dir), fl.get_download_location(url, lora_dir=lora_dir))
         for url in self.get_model_recursive_prop(kind, 'loras', return_list=True, model_def=resolved):
             path = self.get_lora_local_path(lora_dir, url)
-            add('loras', url, path, path if os.path.isfile(path) else None)
+            add('loras', url, path, path if os.path.isfile(path) else None, path)
         handler = self.model_types_handlers[self.get_base_model_type(kind)]
         definitions = handler.query_model_files(lambda name: [os.path.basename(name)] if name else [], self.get_base_model_type(kind), resolved)
         for entry in definitions if isinstance(definitions, list) else [definitions]:
@@ -164,16 +172,99 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return {'models': [self._inventory(m, self._selection(m)) for m in self._payload_models(payload)]}
 
     def _payload_models(self, payload):
-        """Accepts one or more entries, each passing the runtime model whitelist."""
+        """Accepts one or more entries, each a model type WanGP defines in its own quantizations (`_admit`)."""
         models = payload['models']
         if not isinstance(models, list) or not models:
             raise ValueError('Supply one or more models')
         for model in models:
-            self._check(model)
+            self._admit(model)
         return models
+
+    @staticmethod
+    def _key(target):
+        """A file's pin key, as `stacks.json` pins it (`category/filename`): its path from WanGP's folder, where WanGP runs."""
+        return os.path.relpath(os.path.abspath(target)).replace(os.sep, '/')
+
+    @staticmethod
+    def _sha256(path):
+        """A file's SHA-256 and the milliseconds it took to read."""
+        started, digest = time.monotonic(), hashlib.sha256()
+        with open(path, 'rb') as f:
+            for block in iter(lambda: f.read(1 << 24), b''):
+                digest.update(block)
+        return digest.hexdigest(), int((time.monotonic() - started) * 1000)
+
+    @staticmethod
+    def _copy(source, target):
+        """Copies a file under a temporary name, then renames it, so a copy that fails leaves no file WanGP takes as present;
+        the milliseconds it took."""
+        started, part = time.monotonic(), target + '.filmopen-part'
+        os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
+        shutil.copyfile(source, part)
+        os.replace(part, target)
+        return int((time.monotonic() - started) * 1000)
+
+    def _from_cache(self, job, cache, pins, kind, files):
+        """The model cache's half before WanGP downloads (the owner's word 14, 7-40): each missing file the cache holds with its
+        pinned bytes and SHA-256 is copied where WanGP looks for it; a file with no pin, or one whose size or hash differs, is
+        left for WanGP's download. The keys copied in."""
+        copied = set()
+        for f in files:
+            if f['bytes'] is not None:
+                continue
+            key = self._key(f['target'])
+            pin, held = pins.get(key), os.path.join(cache, *key.split('/'))
+            base = dict(job=job, modelType=kind, file=key, cache=held, target=f['target'], pin=pin)
+            if pin is None:
+                log('cache.skip', **base, reason='no pin for this file: the cache serves only files checked against a pin')
+                continue
+            if not os.path.isfile(held):
+                log('cache.miss', **base, reason='not in the cache: WanGP downloads it')
+                continue
+            size = os.path.getsize(held)
+            if size != pin['bytes']:
+                log('cache.refused', **base, bytes=size, reason='its size differs from the pin: not used; WanGP downloads it and the download replaces it')
+                continue
+            digest, hash_ms = self._sha256(held)
+            if digest != pin['sha256']:
+                log('cache.refused', **base, bytes=size, sha256=digest, hashMs=hash_ms,
+                    reason='its SHA-256 differs from the pin: not used; WanGP downloads it and the download replaces it')
+                continue
+            copy_ms = self._copy(held, f['target'])
+            copied.add(key)
+            log('cache.hit', **base, bytes=size, sha256=digest, hashMs=hash_ms, copyMs=copy_ms,
+                reason="its size and SHA-256 match the pin: copied into WanGP's folder")
+        return copied
+
+    def _to_cache(self, job, cache, pins, kind, before, after, copied):
+        """The model cache's half after WanGP downloads: each file WanGP downloaded is checked against its pin and, where it
+        matches, copied into the cache, replacing what was there; one that differs is not kept, and WanGP keeps its own file."""
+        for was, now in zip(before, after):
+            key = self._key(was['target'])
+            if was['bytes'] is not None or now['bytes'] is None or key in copied or key not in pins:
+                continue
+            pin, held = pins[key], os.path.join(cache, *key.split('/'))
+            digest, hash_ms = self._sha256(now['path'])
+            base = dict(job=job, modelType=kind, file=key, cache=held, source=now['path'], pin=pin, bytes=now['bytes'], sha256=digest, hashMs=hash_ms)
+            if now['bytes'] != pin['bytes'] or digest != pin['sha256']:
+                log('cache.notKept', **base, reason=('its size' if now['bytes'] != pin['bytes'] else 'its SHA-256') +
+                    ' differs from the pin: not kept in the cache; WanGP keeps the file it downloaded')
+                continue
+            replaced = os.path.isfile(held)
+            copy_ms = self._copy(now['path'], held)
+            log('cache.kept', **base, copyMs=copy_ms, replaced=replaced,
+                reason='downloaded and matching its pin: copied into the cache' + (', replacing the file there' if replaced else ''))
 
     def _download_models(self, payload):
         models = self._payload_models(payload)
+        # The model cache (the owner's word 14, 7-40): a folder, and the pins of the options asked for.
+        cache, pin_rows = payload.get('cache'), payload.get('pins', [])
+        if cache is not None and not (isinstance(cache, str) and cache) or not isinstance(pin_rows, list) or not all(
+                isinstance(r, dict) and isinstance(r.get('category'), str) and isinstance(r.get('filename'), str)
+                and isinstance(r.get('bytes'), int) and isinstance(r.get('sha256'), str) for r in pin_rows):
+            log('download.refused', cache=cache, pins=pin_rows, reason='the cache is not a folder, or a pin is not {category, filename, bytes, sha256}')
+            raise ValueError('Supply the cache as a folder and the pins as {category, filename, bytes, sha256}')
+        pins = {r['category'] + '/' + r['filename']: r for r in pin_rows}
         with self._lock:
             if self._download and self._jobs[self._download]['state'] in ('queued', 'running'):
                 log('download.busy', job=self._download, reason='one download worker at a time')
@@ -187,7 +278,8 @@ class FilmOpenPlugin(WAN2GPPlugin):
             entry['gen']['download_progress_callback'] = progress
             def work():
                 entry['state'] = 'running'
-                log('download.running', job=job_id, models=models)
+                log('download.running', job=job_id, models=models, cache=cache, pins=pin_rows,
+                    reason='a cached file is used only where it matches its pin' if cache else 'no model cache: WanGP downloads every missing file')
                 try:
                     with download_operation(entry['gen']):
                         for model in models:
@@ -197,6 +289,10 @@ class FilmOpenPlugin(WAN2GPPlugin):
                                 log('download.skip', job=job_id, inventory=inventory, reason='all files present')
                                 continue
                             kind, resolved, calls = selection
+                            copied = self._from_cache(job_id, cache, pins, kind, inventory['files']) if cache else set()
+                            if copied and self._inventory(model, selection)['status'] == 'present':
+                                log('download.skip', job=job_id, modelType=kind, copied=sorted(copied), reason='all files present after the cache')
+                                continue
                             log('download.selection', job=job_id, model=model, reason=inventory['status'],
                                 calls=[dict(property=c[0], source=c[1], fileType=c[2], submodel=c[3], folder=c[4]) for c in calls])
                             # The primary's call (file type 0) also walks the LoRAs, preload, VAE and handler files of the
@@ -205,6 +301,8 @@ class FilmOpenPlugin(WAN2GPPlugin):
                                 log('download.call', job=job_id, modelType=kind, property=prop, source=url, fileType=file_type, submodel=submodel,
                                     folder=folder, elapsedMs=int((time.monotonic() - entry['started']) * 1000))
                                 self.download_models(url, kind, file_type, submodel, force_path=folder, model_def=resolved, gen=entry['gen'])
+                            if cache:
+                                self._to_cache(job_id, cache, pins, kind, inventory['files'], self._inventory(model, selection)['files'], copied)
                     entry['state'] = 'done'
                 except DownloadCancelled as error:
                     entry.update(state='cancelled', error=str(error))
