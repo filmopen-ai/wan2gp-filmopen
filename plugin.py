@@ -17,7 +17,7 @@ from shared.utils.download import _download_relpath
 from shared.utils.download_progress import download_operation, DownloadCancelled
 
 #: The helper version that admits any model type WanGP defines (the owner's word 13, 7-40: no FilmOpen list).
-VERSION = '1.1.0'
+VERSION = '1.1.1'
 #: The WanGP globals the helper requests; WanGP hands them over after `setup_ui`, and `create_ui` logs any it did not.
 GLOBALS = ('WanGP_version', 'server_config', 'get_model_filename', 'get_model_def', 'get_base_model_type', 'get_model_recursive_prop',
            'model_types_handlers', 'transformer_dtype_policy', 'download_models', 'get_lora_dir', 'get_lora_local_path',
@@ -347,10 +347,16 @@ class FilmOpenPlugin(WAN2GPPlugin):
     def _fit_reference(settings, job):
         """An anchor reference (`image_refs`) made the requested shape before the job: WanGP sizes a KI canvas from the picture,
         so it is turned upright by its EXIF orientation (as WanGP turns a reference), centre-cropped to the requested aspect and
-        resized to the requested resolution."""
-        refs, resolution = settings.get('image_refs'), settings.get('resolution')
+        resized to the requested resolution. Only where `video_prompt_type` holds `K` (7-40wm1): in references mode WanGP boxes
+        each picture in its own shape, so those pictures are sent as given."""
+        refs, resolution, letters = settings.get('image_refs'), settings.get('resolution'), settings.get('video_prompt_type') or ''
         if not isinstance(refs, list) or not refs or not isinstance(resolution, str):
             return settings, None
+        if 'K' not in letters:
+            kept = dict(job=job, decision='kept', videoPromptType=letters, references=refs, requested=resolution,
+                        reason="no 'K' in video_prompt_type: WanGP boxes each reference in its own shape, so the pictures go as given")
+            log('reference.fitted', **kept)
+            return settings, kept
         from PIL import Image, ImageOps
         width, height = (int(n) for n in resolution.split('x'))
         source = refs[0]
@@ -359,7 +365,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
             picture = ImageOps.exif_transpose(raw)
             w, h = picture.size
             if (w, h) == (width, height) and stored == (w, h):
-                fitted = dict(job=job, input=dict(path=source, width=w, height=h, stored=list(stored)), crop=None, output=dict(path=source, width=w, height=h),
+                fitted = dict(job=job, decision='fitted', videoPromptType=letters, input=dict(path=source, width=w, height=h, stored=list(stored)), crop=None, output=dict(path=source, width=w, height=h),
                               requested=resolution, reason='already the requested size, upright')
                 log('reference.fitted', **fitted)
                 return settings, fitted
@@ -369,7 +375,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
                 ch = round(w * height / width); box = (0, (h - ch) // 2, w, (h - ch) // 2 + ch)
             out = source + '.filmopen-' + resolution + '.png'
             picture.convert('RGB').crop(box).resize((width, height), Image.LANCZOS).save(out)
-        fitted = dict(job=job, input=dict(path=source, width=w, height=h, stored=list(stored)), crop=list(box), output=dict(path=out, width=width, height=height),
+        fitted = dict(job=job, decision='fitted', videoPromptType=letters, input=dict(path=source, width=w, height=h, stored=list(stored)), crop=list(box), output=dict(path=out, width=width, height=height),
                       requested=resolution, reason='turned upright by its orientation, centre-cropped to the requested aspect and resized: WanGP sizes the canvas from the anchor picture')
         log('reference.fitted', **fitted)
         return dict(settings, image_refs=[out] + refs[1:]), fitted

@@ -1,4 +1,4 @@
-# FilmOpen helper 1.1.0
+# FilmOpen helper 1.1.1
 
 MIT helper for Wan2GP 20.30 (`4f8d5edd93`), installed as `plugins/wan2gp-filmopen`.
 No requirements, key, MCP server or configuration changes. Enable it in Wan2GP's
@@ -26,6 +26,12 @@ refuse another with `Unknown model type <type>` or `Unknown transformer (text
 encoder) quantization <value>`, logged as `models.refused` with WanGP's values.
 FilmOpen recognizes an older helper (1.0.1, with its list) by its version and
 updates it through Set up.
+Version 1.1.1 fits the first `image_refs` picture to the requested resolution only
+where `video_prompt_type` holds `K` (the first picture sets WanGP's canvas: an
+anchored avatar, an edit of that picture). In references mode (`I` alone) WanGP
+boxes each picture in its own shape, so the pictures go as given; either decision
+is logged as `reference.fitted` with `fitted` or `kept`, the letters and the reason.
+FilmOpen asks a 1.1.0 helper to update through Set up.
 Download files takes, beside the models, an optional `cache` folder and the
 `pins` of the files (`{category, filename, bytes, sha256}`): a missing file the
 cache holds at `<cache>/<category>/<filename>` (its path from WanGP's folder,
