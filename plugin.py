@@ -148,7 +148,9 @@ class FilmOpenPlugin(WAN2GPPlugin):
                 textEncoderQuantization=model['textEncoderQuantization'], property=prop, source=source, **item,
                 decision='present' if local else 'missing', reason='present on disk; content not checked' if local else 'not found where WanGP looks')
         for prop, url, _, _, folder in calls:
-            add(prop, url, os.path.join(folder or '', os.path.basename(url)), fl.get_local_model_filename(url, extra_paths=folder))
+            # Where WanGP's download puts it: the URL's own `|folder` form read by WanGP, under the call's folder.
+            add(prop, url, os.path.join(folder or '', os.path.basename(url)), fl.get_local_model_filename(url, extra_paths=folder),
+                fl.get_download_location(url, force_path=folder))
         lora_dir = self.get_lora_dir(kind)
         for prop in ('preload_URLs', 'VAE_URLs'):
             urls = self.get_model_recursive_prop(kind, prop, return_list=True, model_def=resolved) if prop == 'preload_URLs' else resolved.get(prop, [])
