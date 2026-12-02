@@ -28,11 +28,16 @@ FilmOpen recognizes an older helper (1.0.1, with its list) by its version and
 updates it through Set up.
 Download files takes, beside the models, an optional `cache` folder and the
 `pins` of the files (`{category, filename, bytes, sha256}`): a missing file the
-cache holds at `<cache>/<category>/<filename>` (its path from WanGP's folder, `ckpts/Qwen3/tokenizer.json`) with its pinned bytes and SHA-256
-is copied in rather than downloaded, and a file WanGP downloads is copied into
-the cache where it matches its pin (`cache.hit`, `.miss`, `.skip`, `.refused`,
-`.kept`, `.notKept`, each with its path, bytes, hash, times and reason). The
-inventory names each file's `target`, where it is or where WanGP puts it.
+cache holds at `<cache>/<category>/<filename>` (its path from WanGP's folder,
+`ckpts/Qwen3/tokenizer.json`) is copied in rather than downloaded — a pinned one
+only with its pinned bytes and SHA-256 — and a file WanGP downloads is copied into
+the cache, a pinned one only where it matches its pin (`cache.hit`, `.miss`,
+`.refused`, `.kept`, `.notKept`, and each hash's and copy's `cache.hash.*` and
+`cache.copy.*` start, completion or failure, with paths, bytes, SHA-256, times and
+reasons). The inventory names each file's `target`, where it is or where WanGP puts
+it. A definition with a `source` has its own transformer skipped by WanGP's download;
+where its URLs name another definition, the helper fetches the file under that one
+(`download.source`).
 Generate takes `{clientId, settings}`; overrides in settings are Wan2GP text.
 Jobs are in memory: after restart their ids are unknown. Cancel requests; poll
 job to learn the actual end. Only one download worker runs at a time.

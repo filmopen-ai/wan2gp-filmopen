@@ -108,8 +108,8 @@ class FilmOpenPlugin(WAN2GPPlugin):
         and handler files are WanGP's own walk over the resolved definition (`download_models`, :4116-4156); the inventory
         follows that walk and the download leaves it to WanGP. No configuration a person chose in WanGP is applied: a render
         FilmOpen starts names none, so the default is resolved (7-39lw2 plan 2, M2). A module given as a dict of `URLs`/`URLs2`
-        (:4597-4605) and a definition's `source`/`module_source` (:4097) are left out: none of the types FilmOpen's stacks name
-        has one."""
+        (:4597-4605) and a `module_source` (:4097) are left out: none of the types FilmOpen's stacks name has one; a definition's
+        `source` is the download's (`_download_models`)."""
         definition = self._admit(model)
         kind, tq, eq = model['modelType'], model['transformerQuantization'], model['textEncoderQuantization']
         resolver = getattr(self.model_types_handlers[self.get_base_model_type(kind)], 'resolve_runtime_model_def', None)
@@ -188,28 +188,46 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return os.path.relpath(os.path.abspath(target)).replace(os.sep, '/')
 
     @staticmethod
-    def _sha256(path):
-        """A file's SHA-256 and the milliseconds it took to read."""
-        started, digest = time.monotonic(), hashlib.sha256()
-        with open(path, 'rb') as f:
-            for block in iter(lambda: f.read(1 << 24), b''):
-                digest.update(block)
-        return digest.hexdigest(), int((time.monotonic() - started) * 1000)
+    def _sha256(path, **about):
+        """A file's SHA-256, its start, completion or failure logged with its size and time; a failure is raised as it came."""
+        started, digest, size = time.monotonic(), hashlib.sha256(), None
+        try:
+            size = os.path.getsize(path)
+            log('cache.hash.start', **about, source=path, bytes=size)
+            with open(path, 'rb') as f:
+                for block in iter(lambda: f.read(1 << 24), b''):
+                    digest.update(block)
+        except Exception as error:
+            log('cache.hash.failed', **about, source=path, bytes=size, error=f'{type(error).__name__}: {error}', ms=int((time.monotonic() - started) * 1000))
+            raise
+        ms, pin = int((time.monotonic() - started) * 1000), about.get('pin')
+        decision = 'no pin: kept as it is' if pin is None else 'matches the pin' if (size, digest.hexdigest()) == (pin['bytes'], pin['sha256']) else 'differs from the pin'
+        log('cache.hash.done', **about, source=path, bytes=size, sha256=digest.hexdigest(), decision=decision, ms=ms)
+        return digest.hexdigest(), ms
 
     @staticmethod
-    def _copy(source, target):
-        """Copies a file under a temporary name, then renames it, so a copy that fails leaves no file WanGP takes as present;
-        the milliseconds it took."""
-        started, part = time.monotonic(), target + '.filmopen-part'
-        os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
-        shutil.copyfile(source, part)
-        os.replace(part, target)
-        return int((time.monotonic() - started) * 1000)
+    def _copy(source, target, **about):
+        """Copies a file under a temporary name, then renames it, so a copy that fails leaves no file WanGP takes as present; its
+        start, completion or failure logged with the source, destination, size and time. The milliseconds it took."""
+        started, part, size = time.monotonic(), target + '.filmopen-part', None
+        try:
+            size = os.path.getsize(source)
+            log('cache.copy.start', **about, source=source, destination=target, bytes=size)
+            os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
+            shutil.copyfile(source, part)
+            os.replace(part, target)
+        except Exception as error:
+            log('cache.copy.failed', **about, source=source, destination=target, bytes=size, error=f'{type(error).__name__}: {error}',
+                ms=int((time.monotonic() - started) * 1000), reason='the download job fails with this error; nothing is retried')
+            raise
+        ms = int((time.monotonic() - started) * 1000)
+        log('cache.copy.done', **about, source=source, destination=target, bytes=size, ms=ms)
+        return ms
 
     def _from_cache(self, job, cache, pins, kind, files):
-        """The model cache's half before WanGP downloads (the owner's word 14, 7-40): each missing file the cache holds with its
-        pinned bytes and SHA-256 is copied where WanGP looks for it; a file with no pin, or one whose size or hash differs, is
-        left for WanGP's download. The keys copied in."""
+        """The model cache's half before WanGP downloads (the owner's words 13 and 14, 7-40): each missing file the cache holds
+        is copied where WanGP looks for it — where the option pins it, only with the pinned bytes and SHA-256; a pinned file
+        whose size or hash differs is left for WanGP's download. The keys copied in."""
         copied = set()
         for f in files:
             if f['bytes'] is not None:
@@ -217,45 +235,43 @@ class FilmOpenPlugin(WAN2GPPlugin):
             key = self._key(f['target'])
             pin, held = pins.get(key), os.path.join(cache, *key.split('/'))
             base = dict(job=job, modelType=kind, file=key, cache=held, target=f['target'], pin=pin)
-            if pin is None:
-                log('cache.skip', **base, reason='no pin for this file: the cache serves only files checked against a pin')
-                continue
             if not os.path.isfile(held):
                 log('cache.miss', **base, reason='not in the cache: WanGP downloads it')
                 continue
             size = os.path.getsize(held)
-            if size != pin['bytes']:
+            if pin is not None and size != pin['bytes']:
                 log('cache.refused', **base, bytes=size, reason='its size differs from the pin: not used; WanGP downloads it and the download replaces it')
                 continue
-            digest, hash_ms = self._sha256(held)
-            if digest != pin['sha256']:
+            digest, hash_ms = self._sha256(held, job=job, modelType=kind, file=key, pin=pin)
+            if pin is not None and digest != pin['sha256']:
                 log('cache.refused', **base, bytes=size, sha256=digest, hashMs=hash_ms,
                     reason='its SHA-256 differs from the pin: not used; WanGP downloads it and the download replaces it')
                 continue
-            copy_ms = self._copy(held, f['target'])
+            copy_ms = self._copy(held, f['target'], job=job, modelType=kind, file=key)
             copied.add(key)
             log('cache.hit', **base, bytes=size, sha256=digest, hashMs=hash_ms, copyMs=copy_ms,
-                reason="its size and SHA-256 match the pin: copied into WanGP's folder")
+                reason="no pin: copied into WanGP's folder as it is" if pin is None else "its size and SHA-256 match the pin: copied into WanGP's folder")
         return copied
 
     def _to_cache(self, job, cache, pins, kind, before, after, copied):
-        """The model cache's half after WanGP downloads: each file WanGP downloaded is checked against its pin and, where it
-        matches, copied into the cache, replacing what was there; one that differs is not kept, and WanGP keeps its own file."""
+        """The model cache's half after WanGP downloads: each file WanGP downloaded is copied into the cache, replacing what was
+        there — where the option pins it, only when it matches; one that differs is not kept, and WanGP keeps its own file."""
         for was, now in zip(before, after):
             key = self._key(was['target'])
-            if was['bytes'] is not None or now['bytes'] is None or key in copied or key not in pins:
+            if was['bytes'] is not None or now['bytes'] is None or key in copied:
                 continue
-            pin, held = pins[key], os.path.join(cache, *key.split('/'))
-            digest, hash_ms = self._sha256(now['path'])
+            pin, held = pins.get(key), os.path.join(cache, *key.split('/'))
+            digest, hash_ms = self._sha256(now['path'], job=job, modelType=kind, file=key, pin=pin)
             base = dict(job=job, modelType=kind, file=key, cache=held, source=now['path'], pin=pin, bytes=now['bytes'], sha256=digest, hashMs=hash_ms)
-            if now['bytes'] != pin['bytes'] or digest != pin['sha256']:
+            if pin is not None and (now['bytes'] != pin['bytes'] or digest != pin['sha256']):
                 log('cache.notKept', **base, reason=('its size' if now['bytes'] != pin['bytes'] else 'its SHA-256') +
                     ' differs from the pin: not kept in the cache; WanGP keeps the file it downloaded')
                 continue
             replaced = os.path.isfile(held)
-            copy_ms = self._copy(now['path'], held)
+            copy_ms = self._copy(now['path'], held, job=job, modelType=kind, file=key)
             log('cache.kept', **base, copyMs=copy_ms, replaced=replaced,
-                reason='downloaded and matching its pin: copied into the cache' + (', replacing the file there' if replaced else ''))
+                reason=('no pin: copied into the cache as it is' if pin is None else 'downloaded and matching its pin: copied into the cache')
+                + (', replacing the file there' if replaced else ''))
 
     def _download_models(self, payload):
         models = self._payload_models(payload)
@@ -281,7 +297,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
             def work():
                 entry['state'] = 'running'
                 log('download.running', job=job_id, models=models, cache=cache, pins=pin_rows,
-                    reason='a cached file is used only where it matches its pin' if cache else 'no model cache: WanGP downloads every missing file')
+                    reason='a cached file is used as it is, a pinned one only where it matches its pin' if cache else 'no model cache: WanGP downloads every missing file')
                 try:
                     with download_operation(entry['gen']):
                         for model in models:
@@ -303,6 +319,17 @@ class FilmOpenPlugin(WAN2GPPlugin):
                                 log('download.call', job=job_id, modelType=kind, property=prop, source=url, fileType=file_type, submodel=submodel,
                                     folder=folder, elapsedMs=int((time.monotonic() - entry['started']) * 1000))
                                 self.download_models(url, kind, file_type, submodel, force_path=folder, model_def=resolved, gen=entry['gen'])
+                                # WanGP's download skips a sourced definition's own transformer (wgp.py:4096-4100); where its URLs
+                                # name another definition, that file is fetched under it (Ovi 1.1 FastWan's are Ovi 1.1's).
+                                named = (self.get_model_def(kind) or {}).get('URLs' if submodel <= 1 else 'URLs2')
+                                sourced = file_type == 0 and ('source' if submodel <= 1 else 'source2') in resolved
+                                if sourced and not isinstance(named, str):
+                                    log('download.source', job=job_id, modelType=kind, source=url, submodel=submodel, **{'from': None},
+                                        reason="the definition names a source and its own files, which WanGP's download skips; nothing else names them")
+                                if sourced and isinstance(named, str):
+                                    log('download.source', job=job_id, modelType=kind, source=url, submodel=submodel, **{'from': named},
+                                        reason="the definition names a source, so WanGP's download skips this file; it is fetched under the definition its URLs name")
+                                    self.download_models(url, named, file_type, submodel, force_path=folder, model_def=self.get_model_def(named), gen=entry['gen'])
                             if cache:
                                 self._to_cache(job_id, cache, pins, kind, inventory['files'], self._inventory(model, selection)['files'], copied)
                     entry['state'] = 'done'
