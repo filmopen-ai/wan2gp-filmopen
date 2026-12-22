@@ -37,6 +37,11 @@ def _since(started):
 
 
 class FilmOpenPlugin(WAN2GPPlugin):
+    def __init__(self):
+        super().__init__()
+        self.name = 'FilmOpen'
+        self.description = 'FilmOpen\'s helper: renders, model downloads and text for FilmOpen, through WanGP\'s own queue.'
+
     def setup_ui(self):
         for name in GLOBALS:
             self.request_global(name)
