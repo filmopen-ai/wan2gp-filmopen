@@ -1,7 +1,9 @@
-# 1-29W1 step 1 Astra critic: API 8/10, code 8/10; logging included.
 """FilmOpen's six plain Gradio events and its text endpoint; WanGP owns the queue, the downloads and the LLM."""
+import asyncio
+from functools import partial
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -16,8 +18,8 @@ from shared.utils import files_locator as fl
 from shared.utils.download import _download_relpath
 from shared.utils.download_progress import download_operation, DownloadCancelled
 
-#: The helper version that admits any model type WanGP defines (the owner's word 13, 7-40: no FilmOpen list).
-VERSION = '1.1.1'
+#: The helper version. The helper admits any model type WanGP defines and keeps no list of its own.
+VERSION = '1.1.2'
 #: The WanGP globals the helper requests; WanGP hands them over after `setup_ui`, and `create_ui` logs any it did not.
 GLOBALS = ('WanGP_version', 'server_config', 'get_model_filename', 'get_model_def', 'get_base_model_type', 'get_model_recursive_prop',
            'model_types_handlers', 'transformer_dtype_policy', 'download_models', 'get_lora_dir', 'get_lora_local_path',
@@ -31,6 +33,13 @@ def log(event, **values):
     print('[filmopen] ' + event + ' ' + json.dumps(values, default=str), flush=True)
 
 
+def trace(event, values):
+    """A step on the logger `filmopen` at DEBUG; `values` is a function, called only where that level is on."""
+    logger = logging.getLogger('filmopen')
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug('%s %s', event, json.dumps(values(), default=str))
+
+
 def _since(started):
     """A `time.monotonic()` start as the local wall-clock time, for the log."""
     return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - (time.monotonic() - started)))
@@ -40,7 +49,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
     def __init__(self):
         super().__init__()
         self.name = 'FilmOpen'
-        self.description = 'FilmOpen\'s helper: renders, model downloads and text for FilmOpen, through WanGP\'s own queue.'
+        self.description = 'FilmOpen\'s helper: renders go through WanGP\'s own queue, model downloads through its downloader and text through its local LLM.'
 
     def setup_ui(self):
         for name in GLOBALS:
@@ -50,7 +59,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         # WanGP's server serves it at /filmopen: a POST with `model` and `max_tokens` at the top, as FilmOpen's policy binds them.
         self.register_web_app('/filmopen', self._web_app)
         self._jobs, self._session, self._download = {}, None, None
-        # One GPU job at a time (7-26w, answer 7): `_lock` decides both admissions, `_llm` is held for a completion's whole run,
+        # One GPU job at a time: `_lock` decides both admissions, `_llm` is held for a completion's whole run,
         # `_text` is its start while it is held — a value for the log.
         self._lock, self._llm, self._text = threading.Lock(), threading.Lock(), None
         log('setup.done', helper=VERSION)
@@ -66,8 +75,8 @@ class FilmOpenPlugin(WAN2GPPlugin):
         engine = self._engine()
         # wgp.py runs as __main__ and holds the loaded LLM in this global; a plug-in's copy of it is taken before it loads.
         loaded = getattr(sys.modules.get('__main__'), 'prompt_enhancer_llm_model', None) is not None
-        # `admission`: one GPU job at a time (7-26w); the plug-in reads a helper without it as older, so it is updated.
-        # `inventory`: the files are WanGP's resolved selection (7-39lw2), for the plug-in's own check (lw1); no version is raised.
+        # `admission`: one GPU job at a time; FilmOpen reads a helper without it as older, so it is updated.
+        # `inventory`: the files are WanGP's resolved selection, for FilmOpen's own check.
         return dict(helper=VERSION, admission='one-gpu-job', inventory='resolved', wangp=self.WanGP_version, gpu=gpus[0]['name'] if gpus else None,
                     vramBytes=gpus[0]['vramBytes'] if gpus else None, gpus=gpus, torch=torch.__version__,
                     cuda=torch.version.cuda, ramBytes=psutil.virtual_memory().total, profile=cfg.get('profile'),
@@ -112,7 +121,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         module (file type 1) and the encoder, each with the `download_models` arguments WanGP gives it. The LoRAs, preload, VAE
         and handler files are WanGP's own walk over the resolved definition (`download_models`, :4116-4156); the inventory
         follows that walk and the download leaves it to WanGP. No configuration a person chose in WanGP is applied: a render
-        FilmOpen starts names none, so the default is resolved (7-39lw2 plan 2, M2). A module given as a dict of `URLs`/`URLs2`
+        FilmOpen starts names none, so the default is resolved. A module given as a dict of `URLs`/`URLs2`
         (:4597-4605) and a `module_source` (:4097) are left out: none of the types FilmOpen's stacks name has one; a definition's
         `source` is the download's (`_download_models`)."""
         definition = self._admit(model)
@@ -189,7 +198,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
 
     @staticmethod
     def _key(target):
-        """A file's pin key, as `stacks.json` pins it (`category/filename`): its path from WanGP's folder, where WanGP runs."""
+        """A file's pin key (`category/filename`): its path from WanGP's folder, where WanGP runs."""
         return os.path.relpath(os.path.abspath(target)).replace(os.sep, '/')
 
     @staticmethod
@@ -230,7 +239,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
         return ms
 
     def _from_cache(self, job, cache, pins, kind, files):
-        """The model cache's half before WanGP downloads (the owner's words 13 and 14, 7-40): each missing file the cache holds
+        """The model cache's half before WanGP downloads: each missing file the cache holds
         is copied where WanGP looks for it — where the option pins it, only with the pinned bytes and SHA-256; a pinned file
         whose size or hash differs is left for WanGP's download. The keys copied in."""
         copied = set()
@@ -280,7 +289,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
 
     def _download_models(self, payload):
         models = self._payload_models(payload)
-        # The model cache (the owner's word 14, 7-40): a folder, and the pins of the options asked for.
+        # The model cache: a folder, and the pins of the options asked for.
         cache, pin_rows = payload.get('cache'), payload.get('pins', [])
         if cache is not None and not (isinstance(cache, str) and cache) or not isinstance(pin_rows, list) or not all(
                 isinstance(r, dict) and isinstance(r.get('category'), str) and isinstance(r.get('filename'), str)
@@ -352,7 +361,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
     def _fit_reference(settings, job):
         """An anchor reference (`image_refs`) made the requested shape before the job: WanGP sizes a KI canvas from the picture,
         so it is turned upright by its EXIF orientation (as WanGP turns a reference), centre-cropped to the requested aspect and
-        resized to the requested resolution. Only where `video_prompt_type` holds `K` (7-40wm1): in references mode WanGP boxes
+        resized to the requested resolution. Only where `video_prompt_type` holds `K`: in references mode WanGP boxes
         each picture in its own shape, so those pictures are sent as given."""
         refs, resolution, letters = settings.get('image_refs'), settings.get('resolution'), settings.get('video_prompt_type') or ''
         if not isinstance(refs, list) or not refs or not isinstance(resolution, str):
@@ -400,18 +409,24 @@ class FilmOpenPlugin(WAN2GPPlugin):
     def _generate(self, payload):
         client_id = str(payload['clientId'])
         settings = dict(payload['settings'], client_id=client_id)
-        entry = dict(kind='generate', progress={}, started=time.monotonic())
+        # `lock` holds the revision, what it describes (the progress, the result) and the waiting requests together,
+        # and `queued` (WanGP has loaded the job into its queue) with `stop` (a Stop that came before that).
+        entry = dict(kind='generate', progress={}, started=time.monotonic(), lock=threading.Lock(), measuring=threading.Lock(), revision=0, result=None, waiters=set(), queued=False, stop=False)
+        publish = lambda reason, result=None, **progress: self._publish(client_id, entry, reason, result, progress)
+        queued = lambda: self._queued(client_id, entry)
         class Callbacks:
             def on_status(self, status):
-                entry['progress']['status'] = str(status)
+                publish('status', status=str(status))
+                queued()
                 log('job.status', job=client_id, status=str(status))
             def on_progress(self, update):
-                entry['progress'].update(phase=update.phase, step=update.current_step, steps=update.total_steps, status=update.status)
+                publish('progress', phase=update.phase, step=update.current_step, steps=update.total_steps, status=update.status)
                 log('job.progress', job=client_id, progress=entry['progress'])
             def on_error(self, error):
                 log('job.error', job=client_id, error=str(error), stage=getattr(error, 'stage', None))
             def on_complete(self, result):
                 log('job.complete', job=client_id, success=result.success, cancelled=result.cancelled, files=result.generated_files, errors=[str(e) for e in result.errors], elapsedMs=int((time.monotonic() - entry['started']) * 1000))
+                publish('end', result)
         with self._lock:
             if self._llm.locked():
                 log('gpu.busy', refused='render', holder='text', job=client_id, since=self._text, reason='a completion runs on the local LLM')
@@ -428,11 +443,46 @@ class FilmOpenPlugin(WAN2GPPlugin):
             log('generate.admitted', job=client_id, settings=settings, reason='no completion holds the GPU')
         return {'job': client_id, **({'reference': fitted} if fitted else {})}
 
+    @staticmethod
+    def _publish(job_id, entry, reason, result, progress):
+        """What WanGP's job thread says of a job: a change raises the revision and wakes every request that waits for it. It
+        always returns: an error raised in a callback would end the job in WanGP."""
+        with entry['lock']:
+            if result is None and all(k in entry['progress'] and entry['progress'][k] == v for k, v in progress.items()):
+                return
+            entry['progress'].update(progress)
+            if result is not None:
+                entry['result'], entry['stop'] = result, False
+            entry['revision'] += 1
+            revision, waiters = entry['revision'], list(entry['waiters'])
+        said = partial(trace, 'job.revision', lambda: dict(job=job_id, revision=revision, reason=reason, progress=entry['progress'], result=result, waiters=len(waiters)))
+        for stage, step in [('trace', said), *(('wake', wake) for wake in waiters)]:
+            try:
+                step()
+            except Exception as error:
+                log('wait.fail', job=job_id, revision=revision, stage=stage, error=repr(error), trace=traceback.format_exc())
+
+    def _queued(self, job_id, entry):
+        """WanGP's first status of a job comes once it has loaded it into its queue: a Stop that came before is carried out now,
+        once. Under the lock one side does it: the Stop where the job is queued already, this where it is not."""
+        with entry['lock']:
+            due, entry['queued'], entry['stop'] = entry['stop'], True, False
+        if due:
+            try:
+                self._stop(job_id, partial(self._said, job_id, time.monotonic(), deferred=True))
+            except Exception:
+                pass  # `_stop` printed it whole; WanGP's callback goes on, and so does the job.
+
+    @staticmethod
+    def _ended(entry):
+        """A generate job has ended once `on_complete` handed its result over; WanGP marks it done after that."""
+        return entry['result'] is not None or entry['job'].done
+
     def _render(self):
         """The render that holds the GPU, as the log names it — the helper's own job submitted and not done, WanGP's
         generation in progress or a task in WanGP's queue — or None."""
         for job_id, entry in self._jobs.items():
-            if entry['kind'] == 'generate' and not entry['job'].done:
+            if entry['kind'] == 'generate' and not self._ended(entry):
                 return dict(job=job_id, since=_since(entry['started']), reason="the helper's render is submitted and not done")
         if self.is_generation_in_progress():
             return dict(job=None, since=None, reason='WanGP renders')
@@ -447,43 +497,127 @@ class FilmOpenPlugin(WAN2GPPlugin):
             return dict(kind=None, state='unknown', progress=None, files=[], error=None)
         if entry['kind'] == 'download':
             return {k: entry[k] for k in ('kind', 'state', 'progress', 'files', 'error')}
-        job, gen = entry['job'], self.state.value.service._state['gen']
-        if job.done:
-            result = job.result()
+        return self._observed(job_id, entry)[0]
+
+    def _observed(self, job_id, entry):
+        """A generate job as `filmopen_job` answers it, and the revision its progress and end were read at."""
+        with entry['lock']:
+            revision, progress, result, done = entry['revision'], dict(entry['progress']), entry['result'], entry['job'].done
+        gen = self.state.value.service._state['gen']
+        if result is None and done:
+            result = entry['job'].result()
+        if result is not None:
             state = 'done' if result.success and result.generated_files else 'cancelled' if result.cancelled else 'failed'
-            if state == 'done' and 'measured' not in entry:
-                entry['measured'] = [self._measure_file(f) for f in result.generated_files]
-            return dict(kind='generate', state=state, progress=entry['progress'], files=result.generated_files, error=[str(e) for e in result.errors] or None,
-                        **({'measured': entry['measured']} if state == 'done' else {}))
+            if state == 'done':
+                with entry['measuring']:  # Two requests at the end read the files once.
+                    if 'measured' not in entry:
+                        entry['measured'] = [self._measure_file(f) for f in result.generated_files]
+            return dict(kind='generate', state=state, progress=progress, files=result.generated_files, error=[str(e) for e in result.errors] or None,
+                        **({'measured': entry['measured']} if state == 'done' else {})), revision
         queue = [t.get('params', {}).get('client_id') for t in gen.get('queue', []) or [] if isinstance(t, dict)]
         running = bool(queue) and queue[0] == job_id and bool(gen.get('in_progress'))
-        return dict(kind='generate', state='running' if running else 'queued', progress=dict(entry['progress'], download=gen.get('download_progress') if running else None), files=[], error=None)
+        return dict(kind='generate', state='running' if running else 'queued', progress=dict(progress, download=gen.get('download_progress') if running else None), files=[], error=None), revision
+
+    async def _wait(self, job_id, seen):
+        """`GET /filmopen/job/{id}/wait?seen=<revision>`: `filmopen_job`'s object and its `revision`, held while `seen` is the
+        present revision of a render that has not ended. It holds no worker thread; WanGP's job thread wakes this loop."""
+        started, stage = time.monotonic(), 'look'
+        elapsed = lambda: int((time.monotonic() - started) * 1000)
+        trace('wait.start', lambda: dict(job=job_id, seen=seen))
+        try:
+            entry, revision = self._jobs.get(job_id), None
+            if entry is None or entry['kind'] == 'download':
+                reason = 'unknown to this helper' if entry is None else 'a model download is not waited for'
+                answer = self._job({'job': job_id})
+            else:
+                loop, changed = asyncio.get_running_loop(), asyncio.Event()
+                wake = lambda: loop.call_soon_threadsafe(changed.set)
+                with entry['lock']:
+                    reason = 'the job has ended' if self._ended(entry) else 'no present revision was given' if seen != str(entry['revision']) else None
+                    if reason is None:
+                        entry['waiters'].add(wake)
+                if reason is None:
+                    stage, reason = 'wait', 'the request went before the job changed'
+                    try:
+                        await changed.wait()
+                        reason = 'the job changed'
+                    finally:
+                        with entry['lock']:
+                            entry['waiters'].discard(wake)
+                        trace('wait.woken' if changed.is_set() else 'wait.left', lambda: dict(job=job_id, seen=seen, reason=reason, heldMs=elapsed()))
+                stage = 'answer'
+                answer, revision = await asyncio.to_thread(self._observed, job_id, entry)  # It may read a finished file from disk.
+            answer = dict(answer, revision=revision)
+            trace('wait.end', lambda: dict(job=job_id, seen=seen, reason=reason, answer=answer, elapsedMs=elapsed()))
+            return 200, answer
+        except Exception as error:
+            log('wait.fail', job=job_id, seen=seen, stage=stage, error=repr(error), trace=traceback.format_exc(), elapsedMs=elapsed())
+            return 500, dict(error='failed', message=f'{type(error).__name__}: {error}')
+
+    @staticmethod
+    def _said(job_id, started, outcome, reason, **values):
+        trace('stop.end', lambda: dict(job=job_id, outcome=outcome, reason=reason, **values, elapsedMs=int((time.monotonic() - started) * 1000)))
+        return outcome
 
     def _cancel(self, payload):
         job_id = str(payload['job'])
-        entry = self._jobs.get(job_id)
+        entry, said, answer = self._jobs.get(job_id), partial(self._said, job_id, time.monotonic()), {'state': 'requested'}
         if entry is None:
+            said('unknown', 'this helper has no such job')
             return {'state': 'unknown'}
         if self._job(payload)['state'] in ('done', 'failed', 'cancelled'):
+            said('finished', 'the job has ended')
             return {'state': 'finished'}
         if entry['kind'] == 'download':
             entry['gen']['abort'] = True
+            outcome = said('requested', 'a model download reads this flag')
         else:
-            entry['job'].cancel()
-        log('job.cancel', job=job_id, reason='caller requested cancellation; terminal observation follows')
-        return {'state': 'requested'}
+            with entry['lock']:
+                early = not entry['queued'] and not self._ended(entry)
+                if early:
+                    entry['stop'] = True
+            if early:
+                outcome = said('remembered', 'WanGP still loads the job: it is stopped at its first status, when it is in the queue')
+                answer['message'] = 'WanGP is still loading this job. It will be stopped when WanGP has loaded it.'
+            else:
+                outcome = self._stop(job_id, said)
+        log('job.cancel', job=job_id, outcome=outcome, reason='caller requested cancellation; terminal observation follows')
+        return answer
+
+    def _stop(self, job_id, said):
+        """Stops this job alone, waiting or running, by its id in WanGP's queue: WanGP looks the id up again under its own lock.
+        `SessionJob.cancel` is not used: its flag can reach WanGP's general abort after the job has gone, and end the next one."""
+        stage, queue, queue_id = 'list', None, None
+        try:
+            queue = self._session.list_queue()['tasks']
+            queue_id = next((task['queue_id'] for task in queue if task['client_id'] == job_id), None)
+            if queue_id is None:
+                return said('missing', "the job is not in WanGP's queue: nothing is stopped", queue=queue, queueId=None)
+            stage = 'cancel'
+            try:
+                answer = self._session.cancel_queue_task(queue_id)
+            except KeyError as error:
+                return said('gone', 'the job left the queue after it was listed: nothing is stopped', queue=queue, queueId=queue_id, answer=str(error))
+            return said(answer['status'], 'WanGP removed the waiting job, or signalled the running one', queue=queue, queueId=queue_id, answer=answer)
+        except Exception as error:
+            log('stop.fail', job=job_id, stage=stage, queue=queue, queueId=queue_id, error=repr(error), trace=traceback.format_exc())
+            raise
 
     def _web_app(self):
         from fastapi import FastAPI
         from fastapi.responses import JSONResponse
         app = FastAPI()
         @app.get('/version')
-        def version():  # 7-39pb: /filmopen/version, a rented server's readiness probe; it reads nothing but VERSION.
+        def version():  # /filmopen/version, a rented server's readiness probe; it reads nothing but VERSION.
             started = time.monotonic()
             log('version.request', path='/filmopen/version')
             answer = {'filmopen_wan2gp': VERSION}
             log('version.answer', status=200, answer=answer, elapsedMs=int((time.monotonic() - started) * 1000))
             return JSONResponse(answer)
+        @app.get('/job/{job_id}/wait')
+        async def wait(job_id: str, seen: str = ''):
+            status, answer = await self._wait(job_id, seen)
+            return JSONResponse(json.loads(json.dumps(answer, default=str)), status_code=status)  # as the six events write it
         @app.post('/v1/chat/completions')
         def chat(body: dict):  # A plain def: FastAPI runs it on a worker thread, so a long generation blocks no other request.
             status, answer = self._complete(body)
@@ -525,9 +659,9 @@ class FilmOpenPlugin(WAN2GPPlugin):
                 messages = [self._message(m) for m in body['messages']]
                 stage = 'load'
                 log('complete.load.start', engine=requested)
-                # Decision 1, item 4: the engine the request names. WanGP's loader reads it from WanGP's shared config, so WanGP's
+                # The engine the request names. WanGP's loader reads it from WanGP's shared config, so WanGP's
                 # engine, the values to put back and the switch are read and decided under WanGP's own config lock, and the
-                # requested values stand there only while it loads (review 1, M2): a save WanGP makes meanwhile waits, and writes
+                # requested values stand there only while it loads: a save WanGP makes meanwhile waits, and writes
                 # WanGP's own values. The engine stays loaded for this answer; a reset after it makes WanGP's next own use load its
                 # engine again.
                 from shared.utils.config_store import config_lock
@@ -540,7 +674,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
                         switch = requested != actual
                         log('complete.engine', requested=requested, actual=actual, own=own, decision='switch' if switch else 'run',
                             waitedMs=int((held - waited) * 1000), reason="read under WanGP's config lock; its saves wait while the loader runs")
-                        # 1-40a (#63): the restoring try opens before the switch's reset, so WanGP's values are put back however
+                        # The restoring try opens before the switch's reset, so WanGP's values are put back however
                         # the reset or the load ends.
                         try:
                             if switch:
@@ -595,7 +729,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
                     finally:
                         self._llm.release()
             usage = dict(inputTokens=len(ids), outputTokens=result.token_count)
-            # Plan 2, M4, before any decoding (review 1, M3): an answer stopped at its maximum is refused where tools were offered,
+            # Before any decoding: an answer stopped at its maximum is refused where tools were offered,
             # where it holds tool markup (offered or not) or where no words came; only words alone keep `length`.
             if result.stop_reason in ('max_tokens', 'context_limit'):
                 marked = re.search(r'<\s*/?\s*tool_call\s*>', result.raw_text, re.IGNORECASE) is not None  # as WanGP's own scanner reads a tag
@@ -624,7 +758,7 @@ class FilmOpenPlugin(WAN2GPPlugin):
 
     @staticmethod
     def _measure(model, ids, maximum, started, outcome):
-        """Item 8 (7-26w): what one admitted completion took — peak VRAM since its admission, WanGP's RAM, the time and how it
+        """What one admitted completion took — peak VRAM since its admission, WanGP's RAM, the time and how it
         ended; measured, never bounded. A WanGP that dies leaves no line: its terminal's last lines and dmesg stand in. A
         measure that fails is logged and changes nothing: the answer, or the error that ended the call, stands."""
         values = dict(model=model, inputTokens=None if ids is None else len(ids), maxTokens=maximum,
